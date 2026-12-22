@@ -257,6 +257,27 @@ in {
     ++ lib.optional (installerDeviceTree.name != "qcom/sc8280xp-huawei-gaokun3.dtb")
       "installer device tree: ${installerDeviceTree.name} (want qcom/sc8280xp-huawei-gaokun3.dtb)"
     ++ map (p: "installer command line is missing ${p}") installerMissingParams;
+
+  # The controller reads its BDADDR from the NVM when hci_uart probes, so udev
+  # coldplug must not autoload hci_uart before patch-nvm-bdaddr has produced
+  # the patched copy. load-hci-uart is what releases the driver, after the
+  # patch and before bluetooth.service. Each of these entries guards one link
+  # in that chain; without the blacklist the address is the placeholder again
+  # at boot even though the patch unit itself succeeds.
+  bluetoothServices = evaluated.config.systemd.services;
+  loadHciUart = bluetoothServices."load-hci-uart";
+  patchNvm = bluetoothServices."patch-nvm-bdaddr";
+  bluetoothWiringProblems =
+    lib.optional (!(lib.elem "hci_uart" evaluated.config.boot.blacklistedKernelModules))
+      "hci_uart is not blacklisted from autoload; udev would probe the controller before the NVM is patched"
+    ++ lib.optional (!(lib.elem "patch-nvm-bdaddr.service" (loadHciUart.wants or [])))
+      "load-hci-uart does not want patch-nvm-bdaddr.service"
+    ++ lib.optional (!(lib.elem "patch-nvm-bdaddr.service" (loadHciUart.after or [])))
+      "load-hci-uart is not ordered after patch-nvm-bdaddr.service"
+    ++ lib.optional (!(lib.elem "bluetooth.service" (loadHciUart.before or [])))
+      "load-hci-uart is not ordered before bluetooth.service"
+    ++ lib.optional (!(lib.elem "bluetooth.service" (patchNvm.before or [])))
+      "patch-nvm-bdaddr is not ordered before bluetooth.service";
 in {
   eval = pkgs.runCommand "gaokun3-eval" {} ''
     echo ${toplevel} > $out
@@ -270,6 +291,14 @@ in {
       priorities gaokun3=${toString firmwarePriorities.gaokun3} stock=${toString firmwarePriorities.stock},
       order gaokun3=${toString gaokun3Index} stock=${toString stockIndex},
       list: ${lib.concatStringsSep ", " firmwareNames}
+    '';
+
+  bluetooth-wiring =
+    if bluetoothWiringProblems == []
+    then pkgs.runCommand "gaokun3-bluetooth-wiring" {} "touch $out"
+    else throw ''
+      the Bluetooth NVM patch is not ordered before the controller probe:
+        ${lib.concatStringsSep "\n  " bluetoothWiringProblems}
     '';
 
   # hardware.gaokun3.el2.enable adds a boot menu entry and the ESP boot chain;

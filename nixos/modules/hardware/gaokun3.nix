@@ -227,6 +227,13 @@ in {
       softdep ath11k_pci pre: qrtr
     '';
 
+    # udev coldplug would otherwise autoload hci_uart and probe the controller
+    # while the NVM in the firmware environment is still unpatched. The loader
+    # below probes it only after patch-nvm-bdaddr has written the patched copy
+    # and pointed firmware_class.path at it. modprobe hci_uart by name is not
+    # affected by the blacklist.
+    boot.blacklistedKernelModules = ["hci_uart"];
+
     # The kernel's firmware search is the firmware_class.path parameter first
     # and /lib/firmware after it (drivers/base/firmware_loader/main.c: fw_path[]).
     # NixOS has no /lib/firmware -- it points the parameter at the whole
@@ -306,6 +313,34 @@ in {
           fi
           echo -n /var/lib/gaokun3/firmware \
             > /sys/module/firmware_class/parameters/path
+        '';
+      };
+    };
+
+    # The controller reads its BDADDR from the NVM when the driver probes, so
+    # the probe has to happen after the patched NVM is in place. hci_uart is
+    # blacklisted from udev autoload for exactly that; this unit loads it on a
+    # boot, and removes it first when it is already loaded (a switch), so the
+    # fresh probe reads the NVM the patcher just wrote. Wants, not Requires:
+    # if the patcher fails, Bluetooth still probes with the unpatched NVM
+    # rather than not probing at all.
+    systemd.services.load-hci-uart = {
+      description = "Load the QCA Bluetooth driver after NVM patching";
+      wantedBy = ["multi-user.target"];
+      wants = ["patch-nvm-bdaddr.service"];
+      after = ["patch-nvm-bdaddr.service"];
+      before = ["bluetooth.service"];
+      path = [pkgs.kmod];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = pkgs.writeShellScript "load-hci-uart" ''
+          # A boot runs this with the module unloaded; a switch re-runs it with
+          # the module bound. Unloading first makes both paths end in a fresh
+          # probe, and only the switch path has anything to unload.
+          if [ -d /sys/module/hci_uart ]; then
+            modprobe -r hci_uart
+          fi
+          modprobe hci_uart
         '';
       };
     };
